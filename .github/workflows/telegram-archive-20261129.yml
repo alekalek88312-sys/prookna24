@@ -1,0 +1,125 @@
+name: Telegram — согласованный архивный альбом
+on:
+  push:
+    branches: [publish/telegram-archive-20261129]
+    paths:
+      - .github/workflows/telegram-archive-20261129.yml
+      - telegram-posts/20261129/*.enc
+
+permissions:
+  contents: read
+
+concurrency:
+  group: telegram-channel-manual-publish
+  cancel-in-progress: false
+
+jobs:
+  album:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Prepare image and encryption libraries
+        run: python3 -m pip install 'cryptography>=44,<51' 'pillow>=11,<13'
+      - name: Publish the approved Telegram album once
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          set -eu
+          if git cat-file -e HEAD^1:telegram-posts/20261129/part-00.enc 2>/dev/null; then
+            echo "Album already processed. Check Telegram before any new attempt."
+            exit 0
+          fi
+          test "$GITHUB_RUN_ATTEMPT" = "1"
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import hmac
+          import io
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import sys
+          from urllib.error import HTTPError, URLError
+          from urllib.request import Request, urlopen
+          from uuid import uuid4
+          from zipfile import ZipFile
+          from cryptography.hazmat.primitives import hashes
+          from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+          from PIL import Image
+          sys.path.insert(0, "scripts")
+          import telegram_channel as telegram
+
+          scope = b"prookna24/telegram-archive/20261129/v1"
+          token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+          if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+              sys.exit("Telegram bot secret is unavailable.")
+          private_key = X25519PrivateKey.from_private_bytes(hmac.digest(token.encode(), scope, "sha256"))
+          parts = sorted(Path("telegram-posts/20261129").glob("part-*.enc"))
+          if not parts:
+              public_key = private_key.public_key().public_bytes_raw()
+              print("ALBUM_PUBLIC_KEY=" + base64.b64encode(public_key).decode())
+              sys.exit(0)
+
+          try:
+              sealed = base64.b64decode("".join(part.read_text().strip() for part in parts), validate=True)
+              shared = private_key.exchange(X25519PublicKey.from_public_bytes(sealed[:32]))
+              key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=scope).derive(shared)
+              payload = AESGCM(key).decrypt(sealed[32:44], sealed[44:], scope)
+              if hashlib.sha256(payload).hexdigest() != "1d7a93827592babb528f86a843315e8d62bf0e7e961db703644e4270109d1994":
+                  raise ValueError("Archive differs from the approved content.")
+              photos = []
+              with ZipFile(io.BytesIO(payload)) as archive:
+                  caption = archive.read("caption.txt").decode()
+                  crops = [(0, 502, 709, 1034)] * 2 + [(0, 295, 709, 1241)] * 2
+                  for index, crop in enumerate(crops, start=1):
+                      with Image.open(io.BytesIO(archive.read(f"{index}.jpg"))) as source:
+                          photo = io.BytesIO()
+                          source.crop(crop).save(photo, format="PNG")
+                          photos.append(photo.getvalue())
+              if not 0 < len(caption) <= 1024 or len(photos) != 4:
+                  raise ValueError("Expected four photos and one approved caption.")
+              channel_id = telegram.check_access(token)
+
+              media = [{"type": "photo", "media": f"attach://photo{index}"} for index in range(4)]
+              media[0]["caption"] = caption
+              boundary = uuid4().hex
+              body = []
+              def add_part(name, content, filename=None):
+                  header = f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"'
+                  if filename:
+                      header += f'; filename="{filename}"\r\nContent-Type: image/png'
+                  body.extend([header.encode() + b"\r\n\r\n", content, b"\r\n"])
+              add_part("chat_id", str(channel_id).encode())
+              add_part("media", json.dumps(media, ensure_ascii=False).encode())
+              for index, photo in enumerate(photos):
+                  add_part(f"photo{index}", photo, f"archive-{index + 1}.png")
+              body.append(f"--{boundary}--\r\n".encode())
+              request = Request(
+                  f"https://api.telegram.org/bot{token}/sendMediaGroup",
+                  data=b"".join(body),
+                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+              )
+              with urlopen(request, timeout=45) as response:
+                  result = json.load(response)
+          except HTTPError as error:
+              sys.exit(f"Telegram HTTP {error.code}. Check the channel before resending.")
+          except (URLError, TimeoutError, RuntimeError, ValueError):
+              sys.exit("Album unconfirmed. Check the channel before resending.")
+
+          messages = result.get("result", [])
+          if result.get("ok") is not True or len(messages) != 4:
+              sys.exit("Telegram did not confirm four photos. Check the channel before resending.")
+          group = messages[0].get("media_group_id")
+          if not group or any(message.get("media_group_id") != group for message in messages):
+              sys.exit("Album grouping unconfirmed. Check the channel before resending.")
+          if messages[0].get("caption") != caption:
+              sys.exit("Album submitted, but caption verification failed. Check the channel.")
+          print(f"ALBUM_PUBLISHED=https://t.me/{telegram.CHANNEL[1:]}/{messages[0]['message_id']}")
+          PY
