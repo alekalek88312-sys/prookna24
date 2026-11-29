@@ -1,0 +1,171 @@
+name: MAX — проверка окна
+on:
+  push:
+    branches: [publish/max-window-check-20261130]
+    paths:
+      - .github/workflows/max-window-check-20261130.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: max-channel-publish
+  cancel-in-progress: false
+
+jobs:
+  album:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Prepare image and encryption libraries
+        run: python3 -m pip install 'cryptography>=44,<51' 'pillow>=11,<13'
+      - name: Publish the approved album in MAX
+        env:
+          ALBUM_KEY_SOURCE: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          MAX_BOT_TOKEN: ${{ secrets.MAX_BOT_TOKEN }}
+          MAX_CHANNEL_ID: ${{ secrets.MAX_CHANNEL_ID }}
+        run: |
+          set -eu
+          if git cat-file -e HEAD^1:.github/workflows/max-window-check-20261130.yml 2>/dev/null; then
+            echo "Workflow already introduced."
+            exit 0
+          fi
+          test "$GITHUB_RUN_ATTEMPT" = "1"
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import hmac
+          import io
+          import json
+          import os
+          from pathlib import Path
+          import ssl
+          import sys
+          import time
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode, urlsplit
+          from urllib.request import Request, urlopen
+          from uuid import uuid4
+          from zipfile import ZipFile
+
+          from cryptography.hazmat.primitives import hashes
+          from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+          from PIL import Image
+
+          sys.path.insert(0, "scripts")
+          import max_channel as max_api
+
+          def read_album():
+              scope = b"prookna24/max-window-check/20261130/v1"
+              key_scope = b"prookna24/telegram-archive/20261129/v1"
+              secret = os.environ["ALBUM_KEY_SOURCE"].strip().encode()
+              private = X25519PrivateKey.from_private_bytes(hmac.digest(secret, key_scope, "sha256"))
+              parts = sorted(Path("max-posts/window-check-20261130").glob("part-*.enc"))
+              sealed = base64.b64decode("".join(part.read_text().strip() for part in parts), validate=True)
+              shared = private.exchange(X25519PublicKey.from_public_bytes(sealed[:32]))
+              key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=scope).derive(shared)
+              payload = AESGCM(key).decrypt(sealed[32:44], sealed[44:], scope)
+              if hashlib.sha256(payload).hexdigest() != "ad9b3d925a808b3cbf7c7edc8031ad23ff873efa54981de52d17ce66540fb061":
+                  raise ValueError("Unexpected album digest.")
+              with ZipFile(io.BytesIO(payload)) as archive:
+                  return archive.read("caption.txt").decode(), [archive.read("photo.jpg")]
+
+          def report(message, caption):
+              body = message.get("body", {})
+              images = [item for item in body.get("attachments", []) if item.get("type") == "image"]
+              if not body.get("mid") or body.get("text") != caption or len(images) != 1:
+                  raise RuntimeError("MAX did not confirm the exact caption and one image.")
+              link = message.get("url")
+              if isinstance(link, str) and urlsplit(link).hostname in {"max.ru", "www.max.ru"}:
+                  print("MAX_ALBUM_PUBLISHED=" + link)
+              print("MAX_ALBUM_VERIFIED=" + body["mid"])
+
+          def send_json(path, token, payload, context):
+              request = Request(
+                  max_api.ROOT + path,
+                  data=json.dumps(payload, ensure_ascii=False).encode(),
+                  headers={"Authorization": token, "Content-Type": "application/json"},
+              )
+              try:
+                  with urlopen(request, context=context, timeout=35) as response:
+                      return json.load(response)
+              except HTTPError as exc:
+                  if exc.code == 400:
+                      error = json.load(exc)
+                      if error.get("code") == "attachment.not.ready":
+                          return error
+                  raise RuntimeError(f"MAX send HTTP {exc.code}.") from None
+
+          def upload_photo(photo, number, token, context):
+              slot = max_api.request("POST", "/uploads?type=image", token)
+              url = slot.get("url", "")
+              target = urlsplit(url)
+              if target.scheme != "https" or target.hostname != "iu.oneme.ru" or target.username or target.password:
+                  raise RuntimeError("Unexpected MAX image upload host.")
+              boundary = uuid4().hex
+              header = (
+                  f'--{boundary}\r\nContent-Disposition: form-data; name="data"; filename="window-{number}.jpg"'
+                  '\r\nContent-Type: image/jpeg\r\n\r\n'
+              ).encode()
+              body = header + photo + f"\r\n--{boundary}--\r\n".encode()
+              request = Request(url, data=body, headers={
+                  "Authorization": token,
+                  "Content-Type": f"multipart/form-data; boundary={boundary}",
+              })
+              try:
+                  with urlopen(request, context=context, timeout=35) as response:
+                      receipt = json.load(response)
+              except HTTPError as exc:
+                  raise RuntimeError(f"MAX image upload HTTP {exc.code}.") from None
+              entries = list(receipt.get("photos", {}).values())
+              photo_token = entries[0].get("token") if len(entries) == 1 else receipt.get("token")
+              if not isinstance(photo_token, str) or not photo_token:
+                  raise RuntimeError("MAX did not return an image token.")
+              return {"type": "image", "payload": {"token": photo_token}}
+
+          def main():
+              caption, photos = read_album()
+              token = os.environ["MAX_BOT_TOKEN"].strip()
+              channel_id = os.environ["MAX_CHANNEL_ID"].strip() or max_api.DEFAULT_CHANNEL_ID
+              if not token or channel_id != max_api.DEFAULT_CHANNEL_ID:
+                  raise RuntimeError("MAX credentials or channel configuration are unavailable.")
+              chat = max_api.request("GET", f"/chats/{channel_id}", token)
+              title = "".join(char for char in str(chat.get("title") or chat.get("name") or "").casefold() if char.isalnum())
+              link = str(chat.get("link") or "").casefold().rstrip("/")
+              if chat.get("type") not in (None, "channel") or (title != "проокна24" and link != "https://max.ru/channel_prookna24"):
+                  raise RuntimeError("MAX channel could not be verified.")
+              query = "/messages?" + urlencode({"chat_id": channel_id})
+              recent = max_api.request("GET", query + "&count=100", token).get("messages")
+              if not isinstance(recent, list):
+                  raise RuntimeError("MAX recent messages could not be checked.")
+              for message in recent:
+                  if (message.get("body") or {}).get("text") == caption:
+                      report(message, caption)
+                      return
+
+              context = ssl.create_default_context()
+              context.load_verify_locations(cafile="scripts/certs/russian_trusted_ca.pem")
+              attachments = [upload_photo(photo, number, token, context) for number, photo in enumerate(photos, 1)]
+              print("MAX accepted one image upload.", flush=True)
+              content = {"text": caption, "attachments": attachments}
+              for delay in (3, 5, 10, 20):
+                  time.sleep(delay)
+                  result = send_json(query, token, content, context)
+                  if result.get("code") != "attachment.not.ready":
+                      report(result.get("message") or {}, caption)
+                      return
+              raise RuntimeError("MAX reported that the attachments were not ready.")
+
+          try:
+              main()
+          except RuntimeError as exc:
+              sys.exit(str(exc))
+          except Exception as exc:
+              sys.exit(f"MAX album status unconfirmed: {type(exc).__name__}.")
+          PY
